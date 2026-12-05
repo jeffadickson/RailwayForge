@@ -6,7 +6,7 @@
 //   1. Disjointness & totality (never simultaneously Ok and Err)
 //   2. Functor identity & composition laws for Map and MapError
 //   3. Monad left identity, right identity, and associativity laws for Bind
-//   4. Short-circuit error preservation across Map, Bind, Ensure, OrElse
+//   4. Short-circuit error preservation across Map, Bind, Ensure (and Ok preservation across OrElse)
 //   5. Guard soundness for Ensure and totality for Recover
 //   6. Multi-error accumulation completeness for Combine and Collect
 //   7. Three-state [Union] struct safety: Uninitialized state is unreachable
@@ -14,6 +14,12 @@
 //   9. Traverse fail-fast first-error soundness
 //  10. ValidationBag monotonicity & completeness
 //  11. Append-only Railway execution history invariants
+//
+// Scope Note: Proofs cover the pure synchronous Result<T, E> core algebra
+// and monotonic ValidationBag model. Extended runtime conveniences
+// (Result<TError>, Zip, Combine 3/4-arg, TraverseAll, TState overloads,
+// ValidationBag.Clear/Merge, and Task/ValueTask/IAsyncEnumerable async
+// adapters) are verified via C#, CsCheck, Hedgehog, and Stryker suites.
 // ============================================================================
 
 module RailwayLaws {

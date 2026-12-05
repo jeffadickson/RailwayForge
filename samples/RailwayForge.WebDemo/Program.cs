@@ -7,6 +7,8 @@ builder.Services.AddProblemDetails();
 builder.Services.AddSingleton<OrderFulfillmentEngine>();
 
 var app = builder.Build();
+app.UseExceptionHandler();
+app.UseStatusCodePages();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 
@@ -34,18 +36,13 @@ app.MapGet("/api/history", (OrderFulfillmentEngine engine) =>
     });
 });
 
-app.MapPost("/api/orders", async (OrderFulfillmentEngine engine, OrderRequest req) =>
+app.MapPost("/api/orders", async (OrderFulfillmentEngine engine, OrderRequest? req, CancellationToken ct) =>
 {
-    var (res, history) = await engine.ProcessOrderAsync(req);
+    if (req is null)
+        return new ForgeError.Validation("request", "Request body is required.").ToProblemDetails();
 
-    // Single error maps exhaustively via ForgeError -> ProblemDetails (400/401/403/404/409/503/500);
-    // multiple ValidationBag errors map to 400 VALIDATION_MULTIPLE.
-    if (res.TryGetValue(out var receipt, out var errors))
-        return Results.Created($"/api/orders/{receipt.OrderId}", new { receipt, history });
-
-    return errors.Count == 1
-        ? errors[0].ToProblemDetails()
-        : res.ToHttpResult();
+    var (res, history) = await engine.ProcessOrderAsync(req, ct);
+    return res.ToHttpResult(receipt => Results.Created($"/api/orders/{receipt.OrderId}", new { receipt, history }));
 });
 
 app.Run();

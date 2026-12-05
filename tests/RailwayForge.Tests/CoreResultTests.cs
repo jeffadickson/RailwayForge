@@ -13,9 +13,14 @@ public sealed class CoreResultTests
         Result<int, DomainErr> ok = 42;
         Result<int, DomainErr> err = DomainErr.Negative;
 
+#if NET11_0_OR_GREATER
         // Compiler-checked exhaustive switch (no wildcard arm required).
         int v1 = ok switch { int v => v, DomainErr => -1 };
         int v2 = err switch { int v => v, DomainErr e => -(int)e };
+#else
+        int v1 = ok.Match(v => v, _ => -1);
+        int v2 = err.Match(v => v, e => -(int)e);
+#endif
 
         Assert.Equal(42, v1);
         Assert.Equal(-1, v2);
@@ -33,7 +38,11 @@ public sealed class CoreResultTests
             for (int i = 0; i < count; i++)
             {
                 Result<int, DomainErr> r = (i & 3) == 0 ? DomainErr.Zero : i;
+#if NET11_0_OR_GREATER
                 sum += r switch { int v => v, DomainErr => 0 };
+#else
+                sum += r.TryGetValue(out var v, out _) ? v : 0;
+#endif
                 sum += r.Map(static x => x * 2).Ensure(static x => x > 0, DomainErr.Negative).Recover(0);
             }
             return sum;

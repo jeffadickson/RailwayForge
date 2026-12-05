@@ -58,5 +58,13 @@ public abstract record class ForgeError(string Code, string Message) : IForgeErr
 
     /// <summary>Unexpected boundary failure optionally recording the originating <paramref name="ExceptionType"/>.</summary>
     public sealed record class Unexpected(string Message, string? ExceptionType = null)
-        : ForgeError("UNEXPECTED", Message);
+        : ForgeError("UNEXPECTED", Message)
+    {
+        /// <summary>Creates an <see cref="Unexpected"/> error from <paramref name="exception"/>.</summary>
+        public static Unexpected FromException(Exception exception)
+        {
+            ArgumentNullException.ThrowIfNull(exception);
+            return new Unexpected(exception.Message, exception.GetType().Name);
+        }
+    }
 }

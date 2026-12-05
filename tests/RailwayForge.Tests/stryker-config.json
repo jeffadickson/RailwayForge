@@ -1,0 +1,13 @@
+{
+  "stryker-config": {
+    "project": "RailwayForge.csproj",
+    "target-framework": "net10.0",
+    "reporters": [
+      "progress",
+      "cleartext",
+      "json"
+    ],
+    "concurrency": 2,
+    "additional-timeout": 3000
+  }
+}

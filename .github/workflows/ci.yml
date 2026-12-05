@@ -14,10 +14,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 11
+      - name: Setup .NET 10 and 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '11.0.x'
+          dotnet-version: |
+            10.0.x
+            11.0.x
 
       - name: Build (zero warnings)
         run: dotnet build RailwayForge.sln -c Release --no-incremental /warnaserror

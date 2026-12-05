@@ -1,18 +1,20 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Diagnostics;
+using RailwayForge.Analyzers;
+using RailwayForge.OpenTelemetry;
+#if NET11_0_OR_GREATER
 using System.Net;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
-using RailwayForge.Analyzers;
 using RailwayForge.AspNetCore;
-using RailwayForge.OpenTelemetry;
+#endif
 
 namespace RailwayForge.Tests;
 
@@ -182,6 +184,7 @@ public sealed class EdgeCaseAndContractTests
     [Fact]
     public async Task Analyzer_Catches_Await_Discards_And_Custom_Union_Result_Types()
     {
+#if NET11_0_OR_GREATER
         const string source = """
             using System.Runtime.CompilerServices;
             using System.Threading.Tasks;
@@ -212,6 +215,45 @@ public sealed class EdgeCaseAndContractTests
                 }
             }
             """;
+#else
+        const string source = """
+            using System;
+            using System.Runtime.CompilerServices;
+            using System.Threading.Tasks;
+            using RailwayForge;
+
+            namespace System.Runtime.CompilerServices
+            {
+                [AttributeUsage(AttributeTargets.Struct)]
+                internal sealed class UnionAttribute : Attribute { }
+            }
+
+            [Union]
+            public readonly struct CustomResult
+            {
+                private readonly byte _s;
+                public CustomResult(Unit _) => _s = 1;
+                public CustomResult(string e) => _s = 2;
+                public bool HasValue => _s != 0;
+                public object? Value => _s == 1 ? Unit.Value : null;
+            }
+
+            public static class AsyncDemo
+            {
+                public static Task<Result<int, ForgeError>> DoAsync() =>
+                    Task.FromResult<Result<int, ForgeError>>(1);
+                public static CustomResult CustomOp() => new CustomResult(Unit.Value);
+
+                public static async Task BadAsync()
+                {
+                    await DoAsync();            // RF0001 on awaited Result!
+                    CustomOp();                 // RF0001 on custom [Union] *Result!
+                    CustomResult c = default;   // RF0002 on custom [Union] *Result!
+                    _ = c;
+                }
+            }
+            """;
+#endif
 
         var tree = CSharpSyntaxTree.ParseText(source);
         var refs = new List<MetadataReference>
@@ -235,6 +277,7 @@ public sealed class EdgeCaseAndContractTests
         Assert.Single(diags, d => d.Id == ResultUsageAnalyzer.DefaultResultId);
     }
 
+#if NET11_0_OR_GREATER
     [Theory]
     [InlineData("validation", HttpStatusCode.BadRequest)]
     [InlineData("unauthorized", HttpStatusCode.Unauthorized)]
@@ -266,6 +309,7 @@ public sealed class EdgeCaseAndContractTests
         var resp = await client.GetAsync("/" + route);
         Assert.Equal(expected, resp.StatusCode);
     }
+#endif
 
     [Fact]
     public void OpenTelemetry_Records_Custom_NonForgeError_And_DurationHistogram()

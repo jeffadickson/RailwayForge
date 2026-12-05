@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Description>End-to-end runnable C# 15 examples showcasing RailwayForge domains, ValidationBag, aggregation, TState zero-alloc combinators, and OpenTelemetry tracing.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\RailwayForge\RailwayForge.csproj" />
+    <ProjectReference Include="..\..\src\RailwayForge.OpenTelemetry\RailwayForge.OpenTelemetry.csproj" />
+    <ProjectReference Include="..\..\src\RailwayForge.Analyzers\RailwayForge.Analyzers.csproj"
+                      OutputItemType="Analyzer"
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

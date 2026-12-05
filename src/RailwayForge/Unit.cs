@@ -9,6 +9,8 @@ public readonly record struct Unit
     /// <summary>The sole instance of <see cref="Unit"/>.</summary>
     public static readonly Unit Value = default;
 
+    internal static readonly object Boxed = Value;
+
     /// <inheritdoc />
     public override string ToString() => "()";
 }

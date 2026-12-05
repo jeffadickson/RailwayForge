@@ -4,6 +4,8 @@
     <PackageId>RailwayForge.AspNetCore</PackageId>
     <Description>RFC 9457 ProblemDetails and Minimal API IResult boundary adapters for RailwayForge Results.</Description>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsTrimmable>true</IsTrimmable>
+    <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
 
   <ItemGroup>
@@ -14,7 +16,8 @@
     <ProjectReference Include="..\RailwayForge\RailwayForge.csproj" />
     <ProjectReference Include="..\RailwayForge.Analyzers\RailwayForge.Analyzers.csproj"
                       OutputItemType="Analyzer"
-                      ReferenceOutputAssembly="false" />
+                      ReferenceOutputAssembly="false"
+                      PrivateAssets="all" />
   </ItemGroup>
 
 </Project>

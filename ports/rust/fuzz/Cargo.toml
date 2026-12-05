@@ -1,0 +1,19 @@
+[package]
+name = "railwayforge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+railwayforge = { path = ".." }
+
+[[bin]]
+name = "pipeline_and_problem_details"
+path = "fuzz_targets/pipeline_and_problem_details.rs"
+test = false
+doc = false
+bench = false

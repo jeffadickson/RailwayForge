@@ -120,6 +120,15 @@
       document.getElementById('outage').checked = outage;
     }
 
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
     function renderTracks(steps) {
       const byName = Object.fromEntries((steps || []).map(s => [s.name, s]));
       document.getElementById('tracks').innerHTML = ALL_STEPS.map((name, idx) => {
@@ -130,60 +139,79 @@
           : '<span class="badge err">RED · ERROR</span>';
         return `<div class="step ${cls}">
           <div style="font-size:11px;color:#8b949e">Stage ${idx + 1}</div>
-          <div style="font-weight:600;margin:4px 0">${name}</div>
+          <div style="font-weight:600;margin:4px 0">${escapeHtml(name)}</div>
           ${badge}
-          <div style="font-size:11px;color:#8b949e;margin-top:6px">${s ? s.detail : 'Bypassed on error track'}</div>
+          <div style="font-size:11px;color:#8b949e;margin-top:6px">${s ? escapeHtml(s.detail) : 'Bypassed on error track'}</div>
         </div>`;
       }).join('');
     }
 
     async function submitOrder() {
+      const submitBtn = document.querySelector('button.primary');
+      const rawQty = document.getElementById('qty').value;
+      const parsedQty = rawQty === '' ? 0 : Number(rawQty);
       const payload = {
         customerEmail: document.getElementById('email').value,
         sku: document.getElementById('sku').value,
-        quantity: Number(document.getElementById('qty').value),
+        quantity: Number.isFinite(parsedQty) ? Math.trunc(parsedQty) : 0,
         paymentToken: document.getElementById('token').value,
         simulateGatewayOutage: document.getElementById('outage').checked,
       };
-      const resp = await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const body = await resp.json();
-      document.getElementById('response').textContent = `HTTP ${resp.status}\n` + JSON.stringify(body, null, 2);
-      await refreshAll();
-      if (historyCache.length > 0) renderTracks(historyCache[0].steps);
+      submitBtn.disabled = true;
+      try {
+        const resp = await fetch('/api/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const text = await resp.text();
+        let body = null;
+        try { body = text ? JSON.parse(text) : {}; } catch { body = { raw: text }; }
+        document.getElementById('response').textContent = `HTTP ${resp.status}\n` + JSON.stringify(body, null, 2);
+        await refreshAll();
+        if (body?.history?.steps) {
+          renderTracks(body.history.steps);
+        } else if (historyCache.length > 0) {
+          renderTracks(historyCache[0].steps);
+        }
+      } catch (err) {
+        document.getElementById('response').textContent = `Request failed: ${err?.message ?? err}`;
+      } finally {
+        submitBtn.disabled = false;
+      }
     }
 
     async function restock() {
-      await fetch('/api/inventory/restock', { method: 'POST' });
-      await refreshAll();
+      const resp = await fetch('/api/inventory/restock', { method: 'POST' });
+      if (resp.ok) await refreshAll();
     }
 
     async function refreshAll() {
-      const [inv, hist] = await Promise.all([
-        fetch('/api/inventory').then(r => r.json()),
-        fetch('/api/history').then(r => r.json()),
+      const [invResp, histResp] = await Promise.all([
+        fetch('/api/inventory'),
+        fetch('/api/history'),
       ]);
+      if (!invResp.ok || !histResp.ok) return;
+      const [inv, hist] = await Promise.all([invResp.json(), histResp.json()]);
+
       document.getElementById('inventory').innerHTML = inv.map(i =>
         `<div style="display:flex;justify-content:space-between;font-size:12px;padding:4px 0;border-bottom:1px solid #21262d">
-          <span><code>${i.sku}</code> ${i.name}</span><strong>${i.stock} left</strong>
+          <span><code>${escapeHtml(i.sku)}</code> ${escapeHtml(i.name)}</span><strong>${escapeHtml(i.stock)} left</strong>
         </div>`).join('');
 
       document.getElementById('stats').innerHTML =
-        `<span>Total runs: <strong>${hist.total}</strong></span>` +
-        `<span style="color:#3fb950">Succeeded: <strong>${hist.succeeded}</strong></span>` +
-        `<span style="color:#f85149">Failed: <strong>${hist.failed}</strong></span>`;
+        `<span>Total runs: <strong>${escapeHtml(hist.total)}</strong></span>` +
+        `<span style="color:#3fb950">Succeeded: <strong>${escapeHtml(hist.succeeded)}</strong></span>` +
+        `<span style="color:#f85149">Failed: <strong>${escapeHtml(hist.failed)}</strong></span>`;
 
       historyCache = hist.entries;
       document.getElementById('history').innerHTML = hist.entries.map((h, i) => `
         <tr class="hist-row" onclick="inspectHistory(${i})">
-          <td><code>${h.runId}</code></td>
-          <td><span class="badge ${h.succeeded ? 'ok' : 'err'}">${h.httpStatus}</span></td>
-          <td><code>${h.input.sku || '(empty)'}</code> × ${h.input.quantity}</td>
-          <td>${h.errorCode || '—'}</td>
-          <td>${h.summary}</td>
+          <td><code>${escapeHtml(h.runId)}</code></td>
+          <td><span class="badge ${h.succeeded ? 'ok' : 'err'}">${escapeHtml(h.httpStatus)}</span></td>
+          <td><code>${escapeHtml(h.input.sku || '(empty)')}</code> × ${escapeHtml(h.input.quantity)}</td>
+          <td>${escapeHtml(h.errorCode || '—')}</td>
+          <td>${escapeHtml(h.summary)}</td>
         </tr>`).join('');
     }
 

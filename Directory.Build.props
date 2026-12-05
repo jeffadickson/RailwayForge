@@ -9,10 +9,21 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <Version>1.1.0</Version>
     <Authors>Jeff Dickson</Authors>
+    <Copyright>Copyright (c) Jeff Dickson</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/jeffadickson/RailwayForge</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageProjectUrl>https://github.com/jeffadickson/RailwayForge</PackageProjectUrl>
-    <PackageTags>dotnet11;csharp15;unions;result;errors-as-values;railway-oriented-programming;functional;roslyn-analyzer</PackageTags>
+    <PackageTags>dotnet10;dotnet11;csharp15;unions;result;errors-as-values;railway-oriented-programming;functional;roslyn-analyzer</PackageTags>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true' or '$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Condition="'$(IsPackable)' != 'false'" />
+  </ItemGroup>
 </Project>

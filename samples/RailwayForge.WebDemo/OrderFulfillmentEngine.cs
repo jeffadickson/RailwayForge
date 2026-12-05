@@ -51,6 +51,7 @@ public sealed class OrderFulfillmentEngine
     public static readonly ActivitySource TraceSource = new("RailwayForge.WebDemo");
 
     private readonly Lock _lock = new();
+    private long _inventoryEpoch;
     private readonly List<ExecutionHistoryEntry> _history = [];
     private readonly Dictionary<string, SkuItem> _inventory = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -74,6 +75,7 @@ public sealed class OrderFulfillmentEngine
     {
         lock (_lock)
         {
+            _inventoryEpoch++;
             _inventory["RF-PRO-100"] = _inventory["RF-PRO-100"] with { Stock = 12 };
             _inventory["RF-CELL-24"] = _inventory["RF-CELL-24"] with { Stock = 40 };
             _inventory["RF-HSM-KEY"] = _inventory["RF-HSM-KEY"] with { Stock = 2 };
@@ -90,14 +92,17 @@ public sealed class OrderFulfillmentEngine
     /// Records every step outcome into the append-only history log.
     /// </summary>
     public async Task<(Result<OrderReceipt, IReadOnlyList<ForgeError>> Result, ExecutionHistoryEntry History)> ProcessOrderAsync(
-        OrderRequest req)
+        OrderRequest req,
+        CancellationToken ct = default)
     {
+        ArgumentNullException.ThrowIfNull(req);
         string runId = $"run-{Guid.NewGuid():N}"[..12];
         List<RailwayStepTrace> steps = [];
         string traceId = Activity.Current?.TraceId.ToString() ?? runId;
 
-        var pipelineResult = await TraceSource.TraceAsync("webdemo.order_pipeline", async () =>
+        var pipelineResult = await TraceSource.TraceAsync("webdemo.order_pipeline", async token =>
         {
+            token.ThrowIfCancellationRequested();
             traceId = Activity.Current?.TraceId.ToString() ?? traceId;
 
             // Step 1: Multi-error input validation via ValidationBag<ForgeError>
@@ -110,66 +115,97 @@ public sealed class OrderFulfillmentEngine
                     string.Join("; ", valErrors.Select(e => e.Message)), d1));
                 return RailwayForge.Result.Fail<OrderReceipt, IReadOnlyList<ForgeError>>(valErrors);
             }
-            steps.Add(new(0, "ValidateOrder", "Ok", $"{req.Quantity}x {req.Sku} for {req.CustomerEmail}", d1));
+            var cleanReq = validated.Match(v => v, _ => throw new UnreachableException());
+            steps.Add(new(0, "ValidateOrder", "Ok", $"{cleanReq.Quantity}x {cleanReq.Sku} for {cleanReq.CustomerEmail}", d1));
 
-            // Step 2: Check & reserve inventory
+            // Step 2: Check & atomically reserve inventory (prevents TOCTOU races)
             long t2 = Stopwatch.GetTimestamp();
-            var stockRes = CheckInventory(req);
+            var stockRes = ReserveInventory(cleanReq);
             double d2 = Stopwatch.GetElapsedTime(t2).TotalMilliseconds;
             if (stockRes.TryGetError(out var stockErr))
             {
                 steps.Add(new(1, "CheckInventory", "Error", $"{stockErr.Code}: {stockErr.Message}", d2));
                 return RailwayForge.Result.Fail<OrderReceipt, IReadOnlyList<ForgeError>>([stockErr]);
             }
-            var item = stockRes.Match(v => v, _ => throw new UnreachableException());
-            steps.Add(new(1, "CheckInventory", "Ok", $"In stock ({item.Stock} available @ ${item.UnitPrice:F2})", d2));
+            var (item, reservedEpoch) = stockRes.Match(v => v, _ => throw new UnreachableException());
+            steps.Add(new(1, "CheckInventory", "Ok", $"Reserved {cleanReq.Quantity} ({item.Stock} remaining @ ${item.UnitPrice:F2})", d2));
 
-            // Step 3: Authorize payment
+            // Step 3: Authorize payment (compensate/release inventory reservation on failure)
             long t3 = Stopwatch.GetTimestamp();
-            var payRes = await AuthorizePaymentAsync(req, item.UnitPrice * req.Quantity);
+            Result<string, ForgeError> payRes;
+            try
+            {
+                payRes = await AuthorizePaymentAsync(cleanReq, item.UnitPrice * cleanReq.Quantity, token);
+            }
+            catch
+            {
+                ReleaseInventory(item.Sku, cleanReq.Quantity, reservedEpoch);
+                throw;
+            }
             double d3 = Stopwatch.GetElapsedTime(t3).TotalMilliseconds;
             if (payRes.TryGetError(out var payErr))
             {
+                ReleaseInventory(item.Sku, cleanReq.Quantity, reservedEpoch);
                 steps.Add(new(2, "AuthorizePayment", "Error", $"{payErr.Code}: {payErr.Message}", d3));
                 return RailwayForge.Result.Fail<OrderReceipt, IReadOnlyList<ForgeError>>([payErr]);
             }
-            steps.Add(new(2, "AuthorizePayment", "Ok", $"Authorized via {req.PaymentToken[..Math.Min(8, req.PaymentToken.Length)]}...", d3));
+            steps.Add(new(2, "AuthorizePayment", "Ok", $"Authorized via {MaskToken(cleanReq.PaymentToken)}", d3));
 
-            // Step 4: Commit stock deduction & issue receipt
+            // Step 4: Issue receipt for committed reservation
             long t4 = Stopwatch.GetTimestamp();
-            var commitRes = CommitOrder(req);
+            var receipt = IssueReceipt(cleanReq, item);
             double d4 = Stopwatch.GetElapsedTime(t4).TotalMilliseconds;
-            if (commitRes.TryGetError(out var commitErr))
-            {
-                steps.Add(new(3, "CommitOrder", "Error", $"{commitErr.Code}: {commitErr.Message}", d4));
-                return RailwayForge.Result.Fail<OrderReceipt, IReadOnlyList<ForgeError>>([commitErr]);
-            }
-            var receipt = commitRes.Match(v => v, _ => throw new UnreachableException());
             steps.Add(new(3, "CommitOrder", "Ok", $"Order {receipt.OrderId} committed (total ${receipt.Total:F2})", d4));
 
             return RailwayForge.Result.Ok<OrderReceipt, IReadOnlyList<ForgeError>>(receipt);
-        });
+        }, ct: ct);
 
-        var entry = BuildHistoryEntry(runId, traceId, req, pipelineResult, steps);
+        var redactedReq = req with
+        {
+            CustomerEmail = req.CustomerEmail?.Trim() ?? string.Empty,
+            Sku = req.Sku?.Trim() ?? string.Empty,
+            PaymentToken = MaskToken(req.PaymentToken),
+        };
+        var entry = BuildHistoryEntry(runId, traceId, redactedReq, pipelineResult, steps);
         lock (_lock) _history.Add(entry);
         return (pipelineResult, entry);
     }
 
+    private static string MaskToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return string.Empty;
+        var trimmed = token.Trim();
+        return trimmed.Length < 12 ? "****" : string.Concat(trimmed.AsSpan(0, 4), "****");
+    }
+
+    private static bool IsValidEmail(string? email)
+    {
+        if (string.IsNullOrWhiteSpace(email)) return false;
+        if (email.Any(char.IsWhiteSpace)) return false;
+        int at = email.IndexOf('@');
+        return at > 0 && at < email.Length - 1 && email.IndexOf('@', at + 1) < 0;
+    }
+
     private static Result<OrderRequest, IReadOnlyList<ForgeError>> ValidateInput(OrderRequest req)
     {
+        ArgumentNullException.ThrowIfNull(req);
+        string email = req.CustomerEmail?.Trim() ?? string.Empty;
+        string sku = req.Sku?.Trim() ?? string.Empty;
+        string token = req.PaymentToken?.Trim() ?? string.Empty;
+
         var bag = new ValidationBag<ForgeError>();
-        bag.Check(!string.IsNullOrWhiteSpace(req.CustomerEmail) && req.CustomerEmail.Contains('@'),
+        bag.Check(IsValidEmail(email),
                 new ForgeError.Validation("customerEmail", "Valid customer email is required."))
-           .Check(!string.IsNullOrWhiteSpace(req.Sku),
+           .Check(!string.IsNullOrEmpty(sku),
                 new ForgeError.Validation("sku", "SKU is required."))
            .Check(req.Quantity is >= 1 and <= 100,
                 new ForgeError.Validation("quantity", "Quantity must be between 1 and 100."))
-           .Check(!string.IsNullOrWhiteSpace(req.PaymentToken),
+           .Check(!string.IsNullOrEmpty(token),
                 new ForgeError.Validation("paymentToken", "Payment token is required."));
-        return bag.Build(() => req);
+        return bag.Build(() => req with { CustomerEmail = email, Sku = sku, PaymentToken = token });
     }
 
-    private Result<SkuItem, ForgeError> CheckInventory(OrderRequest req)
+    private Result<(SkuItem Item, long Epoch), ForgeError> ReserveInventory(OrderRequest req)
     {
         lock (_lock)
         {
@@ -178,13 +214,31 @@ public sealed class OrderFulfillmentEngine
             if (item.Stock < req.Quantity)
                 return new ForgeError.Conflict("Inventory",
                     $"Insufficient stock for '{item.Sku}': requested {req.Quantity}, available {item.Stock}.");
-            return item;
+
+            var updated = item with { Stock = item.Stock - req.Quantity };
+            _inventory[item.Sku] = updated;
+            return (updated, _inventoryEpoch);
         }
     }
 
-    private static async Task<Result<string, ForgeError>> AuthorizePaymentAsync(OrderRequest req, decimal amount)
+    private void ReleaseInventory(string sku, int quantity, long reservedEpoch)
     {
+        if (quantity <= 0) return;
+        lock (_lock)
+        {
+            if (_inventoryEpoch == reservedEpoch && _inventory.TryGetValue(sku, out var item))
+                _inventory[item.Sku] = item with { Stock = item.Stock + quantity };
+        }
+    }
+
+    private static async Task<Result<string, ForgeError>> AuthorizePaymentAsync(
+        OrderRequest req, decimal amount, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
         await Task.Yield();
+        ct.ThrowIfCancellationRequested();
+        if (amount <= 0)
+            return new ForgeError.Validation("amount", "Authorization amount must be positive.");
         if (req.SimulateGatewayOutage)
             return new ForgeError.Unavailable("PaymentGateway", "Upstream payment processor timed out.");
         if (!req.PaymentToken.StartsWith("tok_", StringComparison.Ordinal))
@@ -192,29 +246,19 @@ public sealed class OrderFulfillmentEngine
         return $"auth_{Guid.NewGuid():N}"[..14];
     }
 
-    private Result<OrderReceipt, ForgeError> CommitOrder(OrderRequest req)
+    private static OrderReceipt IssueReceipt(OrderRequest req, SkuItem item)
     {
-        lock (_lock)
-        {
-            if (!_inventory.TryGetValue(req.Sku, out var item))
-                return new ForgeError.NotFound("Sku", req.Sku, $"SKU '{req.Sku}' disappeared before commit.");
-            if (item.Stock < req.Quantity)
-                return new ForgeError.Conflict("Inventory",
-                    $"Concurrent stock depletion for '{item.Sku}' (available {item.Stock}).");
-
-            _inventory[item.Sku] = item with { Stock = item.Stock - req.Quantity };
-            decimal subtotal = item.UnitPrice * req.Quantity;
-            decimal tax = Math.Round(subtotal * 0.0825m, 2);
-            return new OrderReceipt(
-                $"ORD-{Guid.NewGuid():N}"[..12].ToUpperInvariant(),
-                req.CustomerEmail,
-                item.Sku,
-                req.Quantity,
-                subtotal,
-                tax,
-                subtotal + tax,
-                DateTimeOffset.UtcNow);
-        }
+        decimal subtotal = item.UnitPrice * req.Quantity;
+        decimal tax = Math.Round(subtotal * 0.0825m, 2);
+        return new OrderReceipt(
+            $"ORD-{Guid.NewGuid():N}"[..12].ToUpperInvariant(),
+            req.CustomerEmail,
+            item.Sku,
+            req.Quantity,
+            subtotal,
+            tax,
+            subtotal + tax,
+            DateTimeOffset.UtcNow);
     }
 
     private static ExecutionHistoryEntry BuildHistoryEntry(
