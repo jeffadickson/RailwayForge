@@ -9,6 +9,7 @@ internal readonly record struct ProblemErrorItem(string Code, string Message);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 [JsonSerializable(typeof(ProblemErrorItem[]))]
+[JsonSerializable(typeof(string[]))]
 internal sealed partial class ProblemErrorJsonContext : JsonSerializerContext;
 
 /// <summary>
@@ -149,6 +150,194 @@ public static class ProblemDetailsExtensions
         this IReadOnlyList<ForgeError> errors,
         bool includeExceptionDetails = false) =>
         MapErrorList(errors, includeExceptionDetails);
+
+    /// <summary>
+    /// Converts a <see cref="ContextualError{ForgeError}"/> into an RFC 9457 ProblemDetails <see cref="IResult"/>.
+    /// Internal operational breadcrumbs are redacted by default unless <paramref name="includeContextDetails"/> is <see langword="true"/>.
+    /// </summary>
+    public static IResult ToProblemDetails(
+        this ContextualError<ForgeError> error,
+        bool includeExceptionDetails = false,
+        bool includeContextDetails = false)
+    {
+        ArgumentNullException.ThrowIfNull(error.Cause);
+        if (!includeContextDetails || !error.HasContext)
+            return error.Cause.ToProblemDetails(includeExceptionDetails);
+
+        var frames = error.ContextFrames;
+        var contextItems = new string[frames.Count];
+        for (int i = 0; i < frames.Count; i++)
+            contextItems[i] = frames[i].FormatFrame();
+
+        var serializedContext = JsonSerializer.SerializeToElement(
+            contextItems, ProblemErrorJsonContext.Default.StringArray);
+
+        return error.Cause switch
+        {
+            ForgeError.Validation e => HttpResults.Problem(
+                title: "Validation Error",
+                detail: e.Message,
+                statusCode: StatusCodes.Status400BadRequest,
+                extensions: new Dictionary<string, object?>(3) { ["code"] = e.Code, ["field"] = e.Field, ["context"] = serializedContext }),
+            ForgeError.NotFound e => HttpResults.Problem(
+                title: "Not Found",
+                detail: e.Message,
+                statusCode: StatusCodes.Status404NotFound,
+                extensions: new Dictionary<string, object?>(4) { ["code"] = e.Code, ["resource"] = e.Resource, ["id"] = e.Id, ["context"] = serializedContext }),
+            ForgeError.Conflict e => HttpResults.Problem(
+                title: "Conflict",
+                detail: e.Message,
+                statusCode: StatusCodes.Status409Conflict,
+                extensions: new Dictionary<string, object?>(3) { ["code"] = e.Code, ["target"] = e.Target, ["context"] = serializedContext }),
+            ForgeError.Unauthorized e => HttpResults.Problem(
+                title: "Unauthorized",
+                detail: e.Message,
+                statusCode: StatusCodes.Status401Unauthorized,
+                extensions: new Dictionary<string, object?>(2) { ["code"] = e.Code, ["context"] = serializedContext }),
+            ForgeError.Forbidden e => HttpResults.Problem(
+                title: "Forbidden",
+                detail: e.Message,
+                statusCode: StatusCodes.Status403Forbidden,
+                extensions: new Dictionary<string, object?>(3) { ["code"] = e.Code, ["operation"] = e.Operation, ["context"] = serializedContext }),
+            ForgeError.Unavailable e => HttpResults.Problem(
+                title: "Service Unavailable",
+                detail: e.Message,
+                statusCode: StatusCodes.Status503ServiceUnavailable,
+                extensions: new Dictionary<string, object?>(3) { ["code"] = e.Code, ["dependency"] = e.Dependency, ["context"] = serializedContext }),
+            ForgeError.Unexpected e => HttpResults.Problem(
+                title: "Internal Server Error",
+                detail: includeExceptionDetails ? e.Message : "An unexpected error occurred.",
+                statusCode: StatusCodes.Status500InternalServerError,
+                extensions: includeExceptionDetails && e.ExceptionType is not null
+                    ? new Dictionary<string, object?>(3) { ["code"] = e.Code, ["exceptionType"] = e.ExceptionType, ["context"] = serializedContext }
+                    : new Dictionary<string, object?>(2) { ["code"] = e.Code, ["context"] = serializedContext }),
+        };
+    }
+
+    /// <summary>
+    /// Converts a <see cref="ContextualError{TError}"/> whose cause implements <see cref="IHttpError"/> into an RFC 9457 ProblemDetails <see cref="IResult"/>.
+    /// Internal operational breadcrumbs are redacted by default unless <paramref name="includeContextDetails"/> is <see langword="true"/>.
+    /// </summary>
+    public static IResult ToProblemDetails<TError>(
+        this ContextualError<TError> error,
+        bool includeContextDetails = false)
+        where TError : IHttpError
+    {
+        var cause = error.Cause;
+        if (cause is null) throw new ArgumentNullException(nameof(error));
+        if (!includeContextDetails || !error.HasContext)
+            return cause.ToProblemDetails();
+
+        if (cause.StatusCode is < 100 or > 599)
+            throw new ArgumentOutOfRangeException(nameof(error), cause.StatusCode, "HTTP status code must be between 100 and 599.");
+
+        var sourceExt = cause.Extensions;
+        int capacity = (sourceExt is not null ? sourceExt.Count : 0) + 2;
+        var ext = new Dictionary<string, object?>(capacity)
+        {
+            ["code"] = string.IsNullOrWhiteSpace(cause.Code) ? "ERROR" : cause.Code,
+        };
+
+        if (sourceExt is not null)
+        {
+            foreach (var (k, v) in sourceExt)
+            {
+                if (string.IsNullOrWhiteSpace(k) || IsReservedProblemKey(k))
+                    continue;
+                ext[k] = v;
+            }
+        }
+
+        var frames = error.ContextFrames;
+        var contextItems = new string[frames.Count];
+        for (int i = 0; i < frames.Count; i++)
+            contextItems[i] = frames[i].FormatFrame();
+
+        ext["context"] = JsonSerializer.SerializeToElement(
+            contextItems, ProblemErrorJsonContext.Default.StringArray);
+
+        return HttpResults.Problem(
+            title: cause.Title,
+            detail: cause.Message,
+            statusCode: cause.StatusCode,
+            type: NormalizeOptionalUri(cause.Type),
+            instance: NormalizeOptionalUri(cause.Instance),
+            extensions: ext);
+    }
+
+    /// <summary>Converts a <see cref="Result{T, TError}"/> carrying <see cref="ContextualError{ForgeError}"/> to HTTP 200 OK or ProblemDetails.</summary>
+    public static IResult ToHttpResult<T>(
+        this Result<T, ContextualError<ForgeError>> result,
+        Func<T, IResult>? onOk = null,
+        bool includeExceptionDetails = false,
+        bool includeContextDetails = false)
+    {
+        if (result.TryGetValue(out var value, out var error))
+            return onOk is not null ? onOk(value) : HttpResults.Ok(value);
+        return error.ToProblemDetails(includeExceptionDetails, includeContextDetails);
+    }
+
+    /// <summary>Converts a void-equivalent <see cref="Result{TError}"/> carrying <see cref="ContextualError{ForgeError}"/> to HTTP 204 No Content or ProblemDetails.</summary>
+    public static IResult ToHttpResult(
+        this Result<ContextualError<ForgeError>> result,
+        Func<IResult>? onOk = null,
+        bool includeExceptionDetails = false,
+        bool includeContextDetails = false)
+    {
+        if (result.TryGetValue(out _, out var error))
+            return onOk is not null ? onOk() : HttpResults.NoContent();
+        return error.ToProblemDetails(includeExceptionDetails, includeContextDetails);
+    }
+
+    /// <summary>Converts a <see cref="Result{T, TError}"/> carrying <see cref="ContextualError{TError}"/> of <see cref="IHttpError"/> to HTTP 200 OK or ProblemDetails.</summary>
+    public static IResult ToHttpResult<T, TError>(
+        this Result<T, ContextualError<TError>> result,
+        Func<T, IResult>? onOk = null,
+        bool includeContextDetails = false)
+        where TError : IHttpError
+    {
+        if (result.TryGetValue(out var value, out var error))
+            return onOk is not null ? onOk(value) : HttpResults.Ok(value);
+        return error.ToProblemDetails(includeContextDetails);
+    }
+
+    /// <summary>Converts a void-equivalent <see cref="Result{TError}"/> carrying <see cref="ContextualError{TError}"/> of <see cref="IHttpError"/> to HTTP 204 No Content or ProblemDetails.</summary>
+    public static IResult ToHttpResult<TError>(
+        this Result<ContextualError<TError>> result,
+        Func<IResult>? onOk = null,
+        bool includeContextDetails = false)
+        where TError : IHttpError
+    {
+        if (result.TryGetValue(out _, out var error))
+            return onOk is not null ? onOk() : HttpResults.NoContent();
+        return error.ToProblemDetails(includeContextDetails);
+    }
+
+    /// <summary>Converts a <see cref="Result{T, TError}"/> carrying <see cref="ContextualError{ForgeError}"/> to HTTP 201 Created or ProblemDetails.</summary>
+    public static IResult ToCreatedHttpResult<T>(
+        this Result<T, ContextualError<ForgeError>> result,
+        Func<T, string> uriFactory,
+        bool includeExceptionDetails = false,
+        bool includeContextDetails = false)
+    {
+        ArgumentNullException.ThrowIfNull(uriFactory);
+        if (result.TryGetValue(out var value, out var error))
+            return HttpResults.Created(uriFactory(value), value);
+        return error.ToProblemDetails(includeExceptionDetails, includeContextDetails);
+    }
+
+    /// <summary>Converts a <see cref="Result{T, TError}"/> carrying <see cref="ContextualError{ForgeError}"/> to HTTP 201 Created or ProblemDetails.</summary>
+    public static IResult ToCreatedHttpResult<T>(
+        this Result<T, ContextualError<ForgeError>> result,
+        Func<T, Uri> uriFactory,
+        bool includeExceptionDetails = false,
+        bool includeContextDetails = false)
+    {
+        ArgumentNullException.ThrowIfNull(uriFactory);
+        if (result.TryGetValue(out var value, out var error))
+            return HttpResults.Created(uriFactory(value), value);
+        return error.ToProblemDetails(includeExceptionDetails, includeContextDetails);
+    }
 
     /// <summary>Converts a <see cref="Result{T, ForgeError}"/> to an HTTP 200 OK (or custom <paramref name="onOk"/>) or ProblemDetails response.</summary>
     public static IResult ToHttpResult<T>(

@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 pub mod aggregation;
+pub mod contextual;
 pub mod error;
 pub mod problem_details;
 pub mod result;
@@ -16,9 +17,11 @@ pub use aggregation::{
     PartitionResult, collect, combine2, combine3, combine4, partition, traverse, traverse_all,
     zip2, zip2_with, zip3, zip3_with, zip4, zip4_with,
 };
+pub use contextual::{ContextualError, ErrorContextFrame, ErrorMetadata};
 pub use error::{ForgeError, ForgeErrorInfo};
 pub use problem_details::{
-    ProblemDetails, ProblemErrorItem, to_problem_details, to_problem_details_list,
+    ProblemDetails, ProblemErrorItem, to_problem_details, to_problem_details_contextual,
+    to_problem_details_list,
 };
 pub use result::{
     ForgeResult, RailwayExt, UnitResult, from_condition, from_condition_unit, from_option,

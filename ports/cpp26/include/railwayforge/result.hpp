@@ -1,5 +1,6 @@
 #pragma once
 
+#include "contextual_error.hpp"
 #include "unit.hpp"
 
 #include <concepts>
@@ -259,6 +260,71 @@ public:
             return std::get<0>(std::forward<Self>(self).storage_);
         }
         throw std::invoke(std::forward<ToEx>(to_exception), std::get<1>(std::forward<Self>(self).storage_));
+    }
+
+    /// Attaches an outer context frame on error. Lifts bare E into ContextualError<E>, or appends
+    /// onto an existing ContextualError without double-wrapping.
+    template <typename Self>
+    [[nodiscard]] auto with_context(
+        this Self&& self,
+        std::string context,
+        std::vector<ErrorMetadata> metadata = {})
+    {
+        if constexpr (detail::is_contextual_error_v<E>) {
+            if (self.is_ok()) {
+                return Result<T, E>::ok(std::get<0>(std::forward<Self>(self).storage_));
+            }
+            return Result<T, E>::err(
+                std::get<1>(std::forward<Self>(self).storage_).wrap(std::move(context), std::move(metadata)));
+        } else {
+            if (self.is_ok()) {
+                return Result<T, ContextualError<E>>::ok(std::get<0>(std::forward<Self>(self).storage_));
+            }
+            return Result<T, ContextualError<E>>::err(
+                ContextualError<E>(std::get<1>(std::forward<Self>(self).storage_), std::move(context), std::move(metadata)));
+        }
+    }
+
+    /// Lazily computes a context string only on error (zero formatting / zero allocations on Ok).
+    template <typename Self, typename MakeCtx>
+        requires std::invocable<MakeCtx>
+    [[nodiscard]] auto with_context_lazy(this Self&& self, MakeCtx&& make_context) {
+        if constexpr (detail::is_contextual_error_v<E>) {
+            if (self.is_ok()) {
+                return Result<T, E>::ok(std::get<0>(std::forward<Self>(self).storage_));
+            }
+            return Result<T, E>::err(
+                std::get<1>(std::forward<Self>(self).storage_).wrap(std::string(std::invoke(std::forward<MakeCtx>(make_context)))));
+        } else {
+            if (self.is_ok()) {
+                return Result<T, ContextualError<E>>::ok(std::get<0>(std::forward<Self>(self).storage_));
+            }
+            return Result<T, ContextualError<E>>::err(
+                ContextualError<E>(std::get<1>(std::forward<Self>(self).storage_), std::string(std::invoke(std::forward<MakeCtx>(make_context)))));
+        }
+    }
+
+    /// Translates the error into a higher-layer E2 while preserving the full prior trail and cause.
+    template <typename Self, typename E2>
+    [[nodiscard]] auto wrap_cause(
+        this Self&& self,
+        E2&& outer_cause,
+        std::string context,
+        std::vector<ErrorMetadata> metadata = {})
+    {
+        using CleanE2 = std::remove_cvref_t<E2>;
+        if (self.is_ok()) {
+            return Result<T, ContextualError<CleanE2>>::ok(std::get<0>(std::forward<Self>(self).storage_));
+        }
+        if constexpr (detail::is_contextual_error_v<E>) {
+            return Result<T, ContextualError<CleanE2>>::err(
+                std::get<1>(std::forward<Self>(self).storage_).wrap_cause(
+                    std::forward<E2>(outer_cause), std::move(context), std::move(metadata)));
+        } else {
+            return Result<T, ContextualError<CleanE2>>::err(
+                ContextualError<E>(std::get<1>(std::forward<Self>(self).storage_)).wrap_cause(
+                    std::forward<E2>(outer_cause), std::move(context), std::move(metadata)));
+        }
     }
 
     friend constexpr bool operator==(const Result& a, const Result& b)

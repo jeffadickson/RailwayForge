@@ -14,6 +14,7 @@
 //   9. Traverse fail-fast first-error soundness
 //  10. ValidationBag monotonicity & completeness
 //  11. Append-only Railway execution history invariants
+//  12. Contextual error wrapping: Ok preservation, root-cause preservation, and append-only breadcrumb trails
 //
 // Scope Note: Proofs cover the pure synchronous Result<T, E> core algebra
 // and monotonic ValidationBag model. Extended runtime conveniences
@@ -382,5 +383,46 @@ module RailwayLaws {
       |next| == |history| + 1 &&
       (forall i :: 0 <= i < |history| ==> next[i] == history[i]) &&
       (forall i :: 0 <= i < |next| ==> ValidRunTrace(next[i]))
+  {}
+
+  // ---- 12. Contextual Error Wrapping & Root-Cause Preservation ----
+
+  datatype ContextualError<E> = ContextualError(cause: E, frames: seq<string>)
+
+  function WrapContext<E>(err: ContextualError<E>, ctx: string): ContextualError<E> {
+    ContextualError(err.cause, [ctx] + err.frames)
+  }
+
+  function LiftWithContext<T, E>(r: Result<T, E>, ctx: string): Result<T, ContextualError<E>> {
+    MapError(r, (e: E) => ContextualError(e, [ctx]))
+  }
+
+  function AppendWithContext<T, E>(r: Result<T, ContextualError<E>>, ctx: string): Result<T, ContextualError<E>> {
+    MapError(r, (ce: ContextualError<E>) => WrapContext(ce, ctx))
+  }
+
+  lemma WithContextPreservesOk<T, E>(v: T, c1: string, c2: string)
+    ensures LiftWithContext<T, E>(Ok(v), c1) == Ok(v)
+    ensures AppendWithContext(LiftWithContext<T, E>(Ok(v), c1), c2) == Ok(v)
+  {}
+
+  lemma WithContextPreservesCauseAndIsAppendOnly<E>(err: ContextualError<E>, ctx: string)
+    ensures var wrapped := WrapContext(err, ctx);
+      wrapped.cause == err.cause &&
+      |wrapped.frames| == |err.frames| + 1 &&
+      wrapped.frames[0] == ctx &&
+      wrapped.frames[1..] == err.frames
+  {}
+
+  lemma MultiLayerWrappingPreservesOrderAndRootCause<T, E>(
+    e: E,
+    c1: string,
+    c2: string,
+    c3: string
+  )
+    ensures var r := AppendWithContext(AppendWithContext(LiftWithContext<T, E>(Err(e), c1), c2), c3);
+      r.Err? &&
+      r.error.cause == e &&
+      r.error.frames == [c3, c2, c1]
   {}
 }

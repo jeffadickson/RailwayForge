@@ -72,7 +72,9 @@ namespace detail {
 
 template <typename E>
 inline std::string extract_error_code(const E& err) {
-    if constexpr (std::same_as<std::remove_cvref_t<E>, ForgeError>) {
+    if constexpr (detail::is_contextual_error_v<E>) {
+        return extract_error_code(err.cause());
+    } else if constexpr (std::same_as<std::remove_cvref_t<E>, ForgeError>) {
         return std::string(err.code());
     } else if constexpr (requires { err.code(); }) {
         return std::string(err.code());

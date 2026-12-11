@@ -140,6 +140,20 @@ struct ProblemDetails final {
     return pd;
 }
 
+/// Converts a ContextualError<ForgeError> into ProblemDetails, redacting operational context
+/// breadcrumbs by default unless include_context_details is true.
+[[nodiscard]] inline ProblemDetails to_problem_details(
+    const ContextualError<ForgeError>& error,
+    bool include_exception_details = false,
+    bool include_context_details = false)
+{
+    auto pd = to_problem_details(error.cause(), include_exception_details);
+    if (include_context_details && error.has_context()) {
+        pd.extensions.emplace("context", error.format_context_trail(" -> "));
+    }
+    return pd;
+}
+
 [[nodiscard]] inline ProblemDetails to_problem_details(
     std::span<const ForgeError> errors,
     bool include_exception_details = false)

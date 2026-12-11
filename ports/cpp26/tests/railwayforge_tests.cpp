@@ -232,6 +232,100 @@ void test_boundary_problem_details_and_telemetry() {
     RF_CHECK(sink.events()[1].error_code == "NOT_FOUND");
 }
 
+enum class BusErr { Timeout = 1, Nack = 2, ParityError = 3 };
+enum class StageErr { ExtractFailed = 1, LoadFailed = 2 };
+
+std::ostream& operator<<(std::ostream& os, BusErr e) {
+    switch (e) {
+    case BusErr::Timeout: return os << "Timeout";
+    case BusErr::Nack: return os << "Nack";
+    case BusErr::ParityError: return os << "ParityError";
+    }
+    return os << "Unknown";
+}
+
+std::ostream& operator<<(std::ostream& os, StageErr e) {
+    switch (e) {
+    case StageErr::ExtractFailed: return os << "ExtractFailed";
+    case StageErr::LoadFailed: return os << "LoadFailed";
+    }
+    return os << "Unknown";
+}
+
+void test_contextual_error_bringup_and_etl() {
+    auto write_reg = [](bool fail) -> Result<std::uint32_t, BusErr> {
+        if (fail) return err<std::uint32_t>(BusErr::Timeout);
+        return ok<BusErr>(std::uint32_t{0x1234});
+    };
+
+    // Bare BusErr lifts into ContextualError<BusErr>; subsequent with_context appends without nesting.
+    Result<std::uint32_t, ContextualError<BusErr>> res = write_reg(true)
+        .with_context("init uart0", {{"uart", "uart0"}, {"reg", "0x4000C004"}})
+        .with_context("bringup console")
+        .with_context("boot board", {{"slot", "0"}});
+
+    RF_CHECK(res.is_err());
+    const auto& ce = res.error();
+    RF_CHECK(ce.cause() == BusErr::Timeout);
+    RF_CHECK(ce.has_context());
+    RF_CHECK(ce.context_depth() == 3);
+    RF_CHECK(ce.has_cause(BusErr::Timeout));
+    RF_CHECK(!ce.has_cause(BusErr::Nack));
+    RF_CHECK(ce.try_find_cause<BusErr>() != nullptr && *ce.try_find_cause<BusErr>() == BusErr::Timeout);
+    RF_CHECK(ce.format_context_trail() ==
+        "boot board [slot=0] -> bringup console -> init uart0 [uart=uart0, reg=0x4000C004]");
+    RF_CHECK(ce.format_chain() ==
+        "boot board [slot=0]: bringup console: init uart0 [uart=uart0, reg=0x4000C004]: Timeout");
+
+    // Lazy context factory is skipped on Ok:
+    bool lazy_called = false;
+    auto ok_res = write_reg(false).with_context_lazy([&] {
+        lazy_called = true;
+        return std::string("never evaluated");
+    });
+    RF_CHECK(ok_res.is_ok() && ok_res.value() == 0x1234u);
+    RF_CHECK(!lazy_called);
+
+    // Heterogeneous ETL cause translation with Go-style matching:
+    auto etl_res = err<int>(BusErr::ParityError)
+        .with_context("read partition", {{"row", "4821"}})
+        .wrap_cause(StageErr::ExtractFailed, "extract batch", {{"batch", "2026-12-11"}})
+        .with_context("run nightly etl");
+
+    RF_CHECK(etl_res.is_err());
+    const auto& etl_err = etl_res.error();
+    RF_CHECK(etl_err.cause() == StageErr::ExtractFailed);
+    RF_CHECK(etl_err.has_cause(StageErr::ExtractFailed));
+    RF_CHECK(etl_err.has_cause(BusErr::ParityError));
+    RF_CHECK(!etl_err.has_cause(BusErr::Timeout));
+    RF_CHECK(etl_err.try_find_root_cause<BusErr>() != nullptr &&
+             *etl_err.try_find_root_cause<BusErr>() == BusErr::ParityError);
+    RF_CHECK(etl_err.context_depth() == 3);
+    RF_CHECK(etl_err.format_chain() ==
+        "run nightly etl: extract batch [batch=2026-12-11]: read partition [row=4821]: ExtractFailed (caused by: ParityError)");
+
+    // ProblemDetails redacts context by default and exposes it on opt-in:
+    auto forge_ctx = ContextualError<ForgeError>(
+        ForgeError::unavailable("UartBus", "UART timed out"),
+        "init uart0",
+        {{"reg", "0x4000C004"}}).wrap("boot board");
+
+    auto redacted = to_problem_details(forge_ctx, false, false);
+    RF_CHECK(redacted.status == 503 && redacted.code == "UNAVAILABLE");
+    RF_CHECK(!redacted.extensions.contains("context"));
+
+    auto opted_in = to_problem_details(forge_ctx, false, true);
+    RF_CHECK(opted_in.extensions.at("context") == "boot board -> init uart0 [reg=0x4000C004]");
+
+    // Telemetry records low-cardinality root ForgeError code:
+    TelemetrySink sink;
+    auto traced = trace("cpp.ctx.err", sink, [&] {
+        return err<int>(forge_ctx);
+    });
+    RF_CHECK(traced.is_err());
+    RF_CHECK(sink.events()[0].error_code == "UNAVAILABLE");
+}
+
 } // namespace
 
 int main() {
@@ -239,6 +333,7 @@ int main() {
     test_property_laws_deterministic();
     test_aggregation_and_validation_bag();
     test_boundary_problem_details_and_telemetry();
+    test_contextual_error_bringup_and_etl();
     std::cout << "railwayforge_cpp26_tests: ALL PASSED\n";
     return 0;
 }

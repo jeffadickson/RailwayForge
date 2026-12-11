@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::contextual::ContextualError;
 use crate::error::ForgeError;
 
 /// Individual error summary item inside aggregated multi-error ProblemDetails payloads.
@@ -161,6 +162,22 @@ pub fn to_problem_details(error: &ForgeError, include_exception_details: bool) -
         extensions,
         errors: Vec::new(),
     }
+}
+
+/// Converts a [`ContextualError<ForgeError>`] into [`ProblemDetails`], redacting operational context
+/// breadcrumbs by default unless `include_context_details` is `true`.
+#[must_use]
+pub fn to_problem_details_contextual(
+    error: &ContextualError<ForgeError>,
+    include_exception_details: bool,
+    include_context_details: bool,
+) -> ProblemDetails {
+    let mut pd = to_problem_details(error.cause(), include_exception_details);
+    if include_context_details && error.has_context() {
+        pd.extensions
+            .insert("context".to_owned(), error.format_context_trail(" -> "));
+    }
+    pd
 }
 
 /// Converts a non-empty slice of [`ForgeError`] values into RFC 9457 [`ProblemDetails`].

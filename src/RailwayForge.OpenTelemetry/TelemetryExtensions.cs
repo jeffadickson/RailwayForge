@@ -87,6 +87,23 @@ public static class RailwayTelemetry
             activity.SetTag("error.code", code);
             activity.SetTag("error.type", errorType);
             activity.SetTag("error.message", message);
+
+            if (err is IContextualError ctx && ctx.HasContext)
+            {
+                activity.SetTag("error.context_chain", ctx.FormatContextTrail());
+                activity.SetTag("error.context_depth", ctx.ContextDepth);
+
+                var frames = ctx.ContextFrames;
+                for (int i = frames.Count - 1; i >= 0; i--)
+                {
+                    var metadata = frames[i].Metadata;
+                    for (int j = 0; j < metadata.Count; j++)
+                    {
+                        var meta = metadata[j];
+                        activity.SetTag($"error.context.{meta.Key}", meta.Value);
+                    }
+                }
+            }
         }
     }
 
@@ -133,6 +150,23 @@ public static class RailwayTelemetry
 
     private static (string Code, string Message, string ErrorType) ExtractErrorInfo<TError>(TError err, bool needActivity)
     {
+        if (err is IContextualError ctx)
+        {
+            var (causeCode, causeMsg, causeType) = ExtractErrorInfoObject(ctx.CauseObject, typeof(TError).Name, needActivity);
+            string fullMsg = needActivity && ctx.HasContext ? ctx.FormatChain() : causeMsg;
+            return (causeCode, fullMsg, causeType);
+        }
+
+        return ExtractErrorInfoObject(err, typeof(TError).Name, needActivity);
+    }
+
+    private static (string Code, string Message, string ErrorType) ExtractErrorInfoObject(object? err, string fallbackTypeName, bool needActivity)
+    {
+        while (err is IContextualError nestedCtx)
+        {
+            err = nestedCtx.CauseObject;
+        }
+
         if (err is IForgeError fe)
         {
             string code = string.IsNullOrWhiteSpace(fe.Code) ? "unknown" : fe.Code;
@@ -173,9 +207,9 @@ public static class RailwayTelemetry
             return ("VALIDATION_MULTIPLE", joined, err.GetType().Name);
         }
 
-        string fallbackCode = typeof(TError).Name;
+        string fallbackCode = err?.GetType().Name ?? fallbackTypeName;
         string fallbackMsg = needActivity ? (err?.ToString() ?? "error") : string.Empty;
-        string fallbackType = needActivity ? (err?.GetType().Name ?? fallbackCode) : string.Empty;
+        string fallbackType = needActivity ? fallbackCode : string.Empty;
         return (fallbackCode, fallbackMsg, fallbackType);
     }
 

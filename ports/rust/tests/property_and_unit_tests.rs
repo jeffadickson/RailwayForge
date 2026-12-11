@@ -1,9 +1,9 @@
 use railwayforge::{
-    ForgeError, ForgeErrorInfo, ForgeResult, InMemoryTelemetry, Outcome, ProblemDetails,
-    RailwayExt, UNIT, UnitResult, ValidationBag, collect, combine2, combine3, combine4,
-    from_condition, from_condition_unit, from_option, from_std_result, partition,
-    to_problem_details, to_problem_details_list, trace, traverse, traverse_all, zip2, zip2_with,
-    zip3, zip4,
+    ContextualError, ErrorMetadata, ForgeError, ForgeErrorInfo, ForgeResult, InMemoryTelemetry,
+    Outcome, ProblemDetails, RailwayExt, UNIT, UnitResult, ValidationBag, collect, combine2,
+    combine3, combine4, from_condition, from_condition_unit, from_option, from_std_result,
+    partition, to_problem_details, to_problem_details_contextual, to_problem_details_list, trace,
+    traverse, traverse_all, zip2, zip2_with, zip3, zip4,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,4 +329,134 @@ fn telemetry_trace_records_ok_and_error() {
     assert_eq!(sink.events[0].outcome, Outcome::Ok);
     assert_eq!(sink.events[2].outcome, Outcome::Error);
     assert_eq!(sink.events[2].error_code.as_deref(), Some("NOT_FOUND"));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BusErr {
+    Timeout,
+    Nack,
+    ParityError,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageErr {
+    ExtractFailed,
+    LoadFailed,
+}
+
+#[test]
+fn contextual_error_four_layer_bringup_preserves_cause_and_order_without_double_wrapping() {
+    let write_reg = |fail: bool| -> ForgeResult<u32, BusErr> {
+        if fail {
+            ForgeResult::Err(BusErr::Timeout)
+        } else {
+            ForgeResult::Ok(0x1234)
+        }
+    };
+
+    // Bare BusErr lifts into ContextualError<BusErr>; subsequent with_context appends without nesting.
+    let res: ForgeResult<u32, ContextualError<BusErr>> = write_reg(true)
+        .with_context_meta(
+            "init uart0",
+            [
+                ErrorMetadata::from(("uart", "uart0")),
+                ErrorMetadata::from(("reg", "0x4000C004")),
+            ],
+        )
+        .with_context("bringup console")
+        .with_context_meta("boot board", [ErrorMetadata::from(("slot", "0"))]);
+
+    let err = res.try_err().expect("expected contextual error");
+
+    // Exhaustive match on strongly-typed cause:
+    let action = match err.cause() {
+        BusErr::Timeout => "retry",
+        BusErr::Nack => "reset-bus",
+        BusErr::ParityError => "abort",
+    };
+    assert_eq!(action, "retry");
+    assert!(err.has_context());
+    assert_eq!(err.context_depth(), 3);
+    assert!(err.has_cause(&BusErr::Timeout));
+    assert!(!err.has_cause(&BusErr::Nack));
+    assert_eq!(err.try_find_cause::<BusErr>(), Some(&BusErr::Timeout));
+
+    assert_eq!(
+        err.format_context_trail(" -> "),
+        "boot board [slot=0] -> bringup console -> init uart0 [uart=uart0, reg=0x4000C004]"
+    );
+    assert_eq!(
+        err.format_chain_debug(),
+        "boot board [slot=0]: bringup console: init uart0 [uart=uart0, reg=0x4000C004]: Timeout"
+    );
+
+    // Lazy context factory is skipped on Ok:
+    let mut called = false;
+    let ok = write_reg(false).with_context_lazy(|| {
+        called = true;
+        "never formatted"
+    });
+    assert_eq!(ok, ForgeResult::Ok(0x1234));
+    assert!(!called);
+}
+
+#[test]
+fn contextual_error_wrap_cause_preserves_heterogeneous_cause_chain_and_integrations() {
+    let err_res: ForgeResult<i32, ContextualError<StageErr>> =
+        ForgeResult::<i32, BusErr>::Err(BusErr::ParityError)
+            .with_context_meta("read partition", [ErrorMetadata::from(("row", "4821"))])
+            .wrap_cause_meta(
+                StageErr::ExtractFailed,
+                "extract batch",
+                [ErrorMetadata::from(("batch", "2026-12-11"))],
+            )
+            .with_context("run nightly etl");
+
+    let err = err_res.try_err().expect("expected wrapped error");
+    assert_eq!(err.cause(), &StageErr::ExtractFailed);
+    assert!(err.has_cause(&StageErr::ExtractFailed));
+    assert!(err.has_cause(&BusErr::ParityError));
+    assert!(!err.has_cause(&BusErr::Timeout));
+    assert_eq!(
+        err.try_find_cause::<StageErr>(),
+        Some(&StageErr::ExtractFailed)
+    );
+    assert_eq!(err.try_find_cause::<BusErr>(), Some(&BusErr::ParityError));
+    assert_eq!(
+        err.try_find_root_cause::<BusErr>(),
+        Some(&BusErr::ParityError)
+    );
+    assert_eq!(err.context_depth(), 3);
+    assert_eq!(
+        err.format_chain_debug(),
+        "run nightly etl: extract batch [batch=2026-12-11]: read partition [row=4821]: ExtractFailed (caused by: ParityError)"
+    );
+
+    // ProblemDetails redacts context by default and exposes it on opt-in:
+    let forge_ctx = ContextualError::with_context_meta(
+        ForgeError::unavailable("UartBus", "UART timed out"),
+        "init uart0",
+        [ErrorMetadata::from(("reg", "0x4000C004"))],
+    )
+    .wrap("boot board");
+
+    let redacted = to_problem_details_contextual(&forge_ctx, false, false);
+    assert_eq!(redacted.status, 503);
+    assert_eq!(redacted.code, "UNAVAILABLE");
+    assert!(!redacted.extensions.contains_key("context"));
+
+    let opted_in = to_problem_details_contextual(&forge_ctx, false, true);
+    assert_eq!(
+        opted_in.extensions.get("context").map(String::as_str),
+        Some("boot board -> init uart0 [reg=0x4000C004]")
+    );
+
+    // Telemetry records low-cardinality root ForgeError code:
+    let mut sink = InMemoryTelemetry::default();
+    let traced = trace("rust.ctx.err", &mut sink, || {
+        ForgeResult::<i32, ContextualError<ForgeError>>::Err(forge_ctx.clone())
+    });
+    assert!(traced.is_err());
+    assert_eq!(sink.events[0].error_code.as_deref(), Some("UNAVAILABLE"));
+    assert_ne!(StageErr::ExtractFailed, StageErr::LoadFailed);
 }

@@ -65,4 +65,61 @@ public sealed class AspNetCoreTests
         Assert.Equal(HttpStatusCode.BadRequest, multi.StatusCode);
         Assert.Contains("VALIDATION_MULTIPLE", await multi.Content.ReadAsStringAsync());
     }
+
+    [Fact]
+    public async Task ContextualError_ProblemDetails_Redacts_Breadcrumbs_By_Default_And_Supports_OptIn()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.AddProblemDetails();
+
+        await using var app = builder.Build();
+        app.MapGet("/ctx-redacted", () =>
+            Result.Fail<int, ForgeError>(new ForgeError.Unavailable("UartBus", "UART timed out"))
+                .WithContext("init uart0", ("reg", "0x4000C004"))
+                .WithContext("boot board")
+                .ToHttpResult());
+
+        app.MapGet("/ctx-optin", () =>
+            Result.Fail<int, ForgeError>(new ForgeError.Unavailable("UartBus", "UART timed out"))
+                .WithContext("init uart0", ("reg", "0x4000C004"))
+                .WithContext("boot board")
+                .ToHttpResult(includeContextDetails: true));
+
+        app.MapGet("/ctx-http-error", () =>
+            Result.Fail<int, RateLimitError>(new RateLimitError(45))
+                .WithContext("call downstream")
+                .ToHttpResult(includeContextDetails: true));
+
+        app.MapGet("/ctx-created-ok", () =>
+            Result.Ok<int, ForgeError>(123)
+                .WithContext("create order")
+                .ToCreatedHttpResult(id => $"/orders/{id}"));
+
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+
+        var redacted = await client.GetAsync("/ctx-redacted");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, redacted.StatusCode);
+        string redactedBody = await redacted.Content.ReadAsStringAsync();
+        Assert.Contains("UNAVAILABLE", redactedBody);
+        Assert.DoesNotContain("0x4000C004", redactedBody);
+        Assert.DoesNotContain("boot board", redactedBody);
+
+        var optIn = await client.GetAsync("/ctx-optin");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, optIn.StatusCode);
+        string optInBody = await optIn.Content.ReadAsStringAsync();
+        Assert.Contains("UNAVAILABLE", optInBody);
+        Assert.Contains("boot board", optInBody);
+        Assert.Contains("init uart0 [reg=0x4000C004]", optInBody);
+
+        var httpErr = await client.GetAsync("/ctx-http-error");
+        Assert.Equal(HttpStatusCode.TooManyRequests, httpErr.StatusCode);
+        string httpErrBody = await httpErr.Content.ReadAsStringAsync();
+        Assert.Contains("RATE_LIMITED", httpErrBody);
+        Assert.Contains("call downstream", httpErrBody);
+
+        var created = await client.GetAsync("/ctx-created-ok");
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+    }
 }
